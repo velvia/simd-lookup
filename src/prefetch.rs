@@ -326,8 +326,8 @@ pub fn prefetch_eight_masked<T, L: CacheLevel>(base: &T, offsets: [u32; 8], mask
     let offsets_u32_simd = wide::u32x8::from(offsets) * (std::mem::size_of::<T>() as u32);
     let zero_offsets_simd = wide::u32x8::splat(0);
     let mask_simd = wide::u32x8::from_bitmask(mask);
-    // Blend API: mask.blend(true_value, false_value)
-    let blended_offsets_simd = mask_simd.blend(offsets_u32_simd, zero_offsets_simd);
+    // Select API: mask.select(true_value, false_value)
+    let blended_offsets_simd = mask_simd.select(offsets_u32_simd, zero_offsets_simd);
 
     // Calculate final addresses
     let offsets_u64_simd = blended_offsets_simd.widen_to_u64x8();

@@ -4,9 +4,12 @@
 //! that are not directly available in the `wide` crate, including:
 //! - Widening operations (u32x8 → u64x8)
 //! - Bitmask to vector conversion
-//! - Shuffle/permute operations
 //! - Vector splitting (high/low extraction)
 //! - Cross-platform optimizations for x86_64 and aarch64
+//!
+//! Note: Runtime-index `shuffle` / `shuffle_zeroing` / `shuffle_wrapping` is provided directly
+//! by `wide >= 1.7` as inherent methods on all SIMD types (and `wide::ShuffleExt` for 2–4 vector
+//! shuffles), so `WideUtilsExt::shuffle` was removed in `0.2.0`.
 //!
 //! # Examples
 //!
@@ -115,10 +118,6 @@ pub trait WideUtilsExt: Sized {
 
     /// Widen the vector elements to a larger type
     fn widen_to_u64x8(self) -> Self::Widened;
-
-    /// Shuffle elements according to the given indices (indices are same SIMD type).
-    /// `result[i] = self[indices[i]]`
-    fn shuffle(self, indices: Self) -> Self;
 
     /// Double each element (self + self). Wraps on overflow.
     ///
@@ -247,32 +246,6 @@ impl WideUtilsExt for u32x8 {
             widen_u32x8_to_u64x8_scalar(self)
         }
     }
-
-    #[inline(always)]
-    fn shuffle(self, indices: Self) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx2") {
-                return unsafe { shuffle_u32x8_avx2(self, indices) };
-            }
-            return shuffle_u32x8_scalar(self, indices);
-        }
-
-        // On ARM, try SVE first (has native permute), fall back to scalar
-        // (NEON TBL requires byte-level index conversion which adds overhead)
-        #[cfg(target_arch = "aarch64")]
-        {
-            if std::arch::is_aarch64_feature_detected!("sve") {
-                return unsafe { shuffle_u32x8_sve(self, indices) };
-            }
-            return shuffle_u32x8_scalar(self, indices);
-        }
-
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            shuffle_u32x8_scalar(self, indices)
-        }
-    }
 }
 
 impl WideUtilsExt for u32x4 {
@@ -298,18 +271,6 @@ impl WideUtilsExt for u32x4 {
             widen_u32x4_to_u64x4_scalar(self)
         }
     }
-
-    #[inline(always)]
-    fn shuffle(self, indices: Self) -> Self {
-        #[cfg(target_arch = "aarch64")]
-        {
-            if std::arch::is_aarch64_feature_detected!("sve") {
-                return unsafe { shuffle_u32x4_sve(self, indices) };
-            }
-        }
-        // Scalar fallback - faster than NEON TBL for u32 (no byte-index conversion)
-        shuffle_u32x4_scalar(self, indices)
-    }
 }
 
 impl WideUtilsExt for u8x16 {
@@ -318,28 +279,6 @@ impl WideUtilsExt for u8x16 {
     #[inline(always)]
     fn widen_to_u64x8(self) -> () {
         // Not applicable for u8x16
-    }
-
-    #[inline(always)]
-    fn shuffle(self, indices: Self) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("ssse3") {
-                return unsafe { shuffle_u8x16_ssse3(self, indices) };
-            }
-            return shuffle_u8x16_scalar(self, indices);
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        {
-            // SVE has native tbl, but NEON TBL is already optimal for u8x16
-            return unsafe { shuffle_u8x16_neon(self, indices) };
-        }
-
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            shuffle_u8x16_scalar(self, indices)
-        }
     }
 }
 
@@ -521,30 +460,6 @@ unsafe fn u32x8_from_bitmask_avx2(mask: u8) -> u32x8 {
     u32x8::from(values)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn shuffle_u32x8_avx2(input: u32x8, indices: u32x8) -> u32x8 {
-    unsafe {
-        let raw = std::mem::transmute::<u32x8, __m256i>(input);
-        let idx = std::mem::transmute::<u32x8, __m256i>(indices);
-        let shuffled = _mm256_permutevar8x32_epi32(raw, idx);
-        std::mem::transmute::<__m256i, u32x8>(shuffled)
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "ssse3")]
-unsafe fn shuffle_u8x16_ssse3(input: u8x16, indices: u8x16) -> u8x16 {
-    unsafe {
-        let raw = std::mem::transmute::<u8x16, __m128i>(input);
-        let idx = std::mem::transmute::<u8x16, __m128i>(indices);
-        let shuffled = _mm_shuffle_epi8(raw, idx);
-        std::mem::transmute::<__m128i, u8x16>(shuffled)
-    }
-}
-
 // =============================================================================
 // ARM NEON Implementations
 // =============================================================================
@@ -677,101 +592,37 @@ unsafe fn u32x8_from_bitmask_neon(mask: u8) -> u32x8 {
     }
 }
 
-/// NEON u8x16 shuffle using TBL instruction
-#[cfg(target_arch = "aarch64")]
-#[inline]
-unsafe fn shuffle_u8x16_neon(input: u8x16, indices: u8x16) -> u8x16 {
-    unsafe {
-        let arr = input.to_array();
-        let idx_arr = indices.to_array();
-        let data = vld1q_u8(arr.as_ptr());
-        let idx = vld1q_u8(idx_arr.as_ptr());
-        let result = vqtbl1q_u8(data, idx);
-        let mut out = [0u8; 16];
-        vst1q_u8(out.as_mut_ptr(), result);
-        u8x16::from(out)
-    }
-}
-
-// NOTE: NEON TBL-based u32x4/u32x8 shuffle implementations were removed.
-// While NEON TBL is fast for u8x16 shuffles, using it for u32 shuffles requires
-// converting u32 indices to byte indices (4 bytes per element) via a loop,
-// which adds significant overhead. Scalar shuffle is faster for u32 types on ARM
-// unless SVE is available.
-
 // =============================================================================
-// SVE Implementations (ARM Scalable Vector Extension)
+// Note on Shuffle & ARM SVE TBL (Removed in 0.2.0)
 // =============================================================================
-
-/// SVE u32x4 shuffle using TBL instruction via inline assembly
-/// SVE TBL does element-wise table lookup with native u32 indices (no byte conversion needed)
-#[cfg(target_arch = "aarch64")]
-#[inline]
-#[target_feature(enable = "sve")]
-unsafe fn shuffle_u32x4_sve(input: u32x4, indices: u32x4) -> u32x4 {
-    use std::arch::asm;
-    let data_arr = input.to_array();
-    let idx_arr = indices.to_array();
-    let mut out = [0u32; 4];
-
-    unsafe {
-        asm!(
-            "ptrue p0.s, vl4",           // Predicate for 4 elements
-            "ld1w {{z0.s}}, p0/z, [{data}]",  // Load data
-            "ld1w {{z1.s}}, p0/z, [{idx}]",   // Load indices
-            "tbl z2.s, {{z0.s}}, z1.s",       // Table lookup permute
-            "st1w {{z2.s}}, p0, [{out}]",     // Store result
-            data = in(reg) data_arr.as_ptr(),
-            idx = in(reg) idx_arr.as_ptr(),
-            out = in(reg) out.as_mut_ptr(),
-            options(nostack)
-        );
-    }
-    u32x4::from(out)
-}
-
-/// SVE u32x8 shuffle using TBL instruction via inline assembly
-/// Processes as two u32x4 halves
-#[cfg(target_arch = "aarch64")]
-#[inline]
-#[target_feature(enable = "sve")]
-unsafe fn shuffle_u32x8_sve(input: u32x8, indices: u32x8) -> u32x8 {
-    use std::arch::asm;
-    let data_arr = input.to_array();
-    let idx_arr = indices.to_array();
-    let mut out = [0u32; 8];
-
-    unsafe {
-        // Process low half (indices 0-3 reference data 0-3)
-        asm!(
-            "ptrue p0.s, vl4",
-            "ld1w {{z0.s}}, p0/z, [{data}]",
-            "ld1w {{z1.s}}, p0/z, [{idx}]",
-            "tbl z2.s, {{z0.s}}, z1.s",
-            "st1w {{z2.s}}, p0, [{out}]",
-            data = in(reg) data_arr.as_ptr(),
-            idx = in(reg) idx_arr.as_ptr(),
-            out = in(reg) out.as_mut_ptr(),
-            options(nostack)
-        );
-
-        // Process high half (indices 4-7 reference data 4-7, adjusted by -4)
-        asm!(
-            "ptrue p0.s, vl4",
-            "ld1w {{z0.s}}, p0/z, [{data}]",  // Load high data
-            "ld1w {{z1.s}}, p0/z, [{idx}]",   // Load high indices
-            "mov z3.s, #4",                    // Load constant 4
-            "sub z1.s, z1.s, z3.s",           // Subtract 4 from indices
-            "tbl z2.s, {{z0.s}}, z1.s",       // Table lookup
-            "st1w {{z2.s}}, p0, [{out}]",
-            data = in(reg) data_arr.as_ptr().add(4),
-            idx = in(reg) idx_arr.as_ptr().add(4),
-            out = in(reg) out.as_mut_ptr().add(4),
-            options(nostack)
-        );
-    }
-    u32x8::from(out)
-}
+//
+// `wide >= 1.7` provides inherent `.shuffle()` / `.shuffle_zeroing()` / `.shuffle_wrapping()`
+// on all SIMD types (and `wide::ShuffleExt` for 2-4 vector shuffles):
+//   - x86_64: AVX-512VL `vpermd`, AVX2 `vpermd`, SSSE3 `pshufb`
+//   - aarch64 NEON: `vqtbl1q_u8` / `vqtbl2q_u8` with register-only `to_byte_indices()`
+//     (4 vector bitwise/shift ops, no scalar loop)
+//   - wasm32: `simd128` swizzle
+//
+// The previous experimental ARM SVE `tbl` inline-assembly paths (`shuffle_u32x4_sve` and
+// `shuffle_u32x8_sve`) were removed because:
+//   1. `shuffle_u32x8_sve` split into two independent `vl4` lookups, so any cross-half index
+//      (e.g. reverse or compress shuffles) silently yielded 0.
+//   2. Both `asm!` blocks wrote `p0` and `z0-z3` (aliasing NEON `v0-v3`) without clobber
+//      declarations, risking silent register corruption under optimization.
+//   3. Round-tripping through stack arrays (`to_array`/`ld1w`/`st1w`/`from`) plus runtime
+//      `is_aarch64_feature_detected!("sve")` erased the ~2-3 cycle ALU edge over `wide`'s
+//      register-only NEON path.
+//
+// If revisiting native 32-bit ARM SVE/SVE2 `tbl` (e.g. for AWS Graviton3/4 hot loops):
+//   1. Expose it under a non-colliding name (e.g. `shuffle_sve`) that delegates to
+//      `self.shuffle(indices)` on non-SVE targets so it does not shadow `wide`'s `.shuffle()`.
+//   2. Keep values in vector registers (avoid stack loads/stores) and declare proper clobbers
+//      or wait for stabilized `std::arch::aarch64` SVE intrinsics.
+//   3. For `u32x8`, check vector length (`cntw >= 8` for single 256-bit `vl8` `tbl` on
+//      Graviton3) or use SVE2's two-register `tbl z2.s, {z0.s, z1.s}, z3.s` on 128-bit SVE2
+//      CPUs (Graviton4 / Neoverse V2).
+//   4. Test and benchmark directly on real SVE hardware against `wide`'s NEON path (Apple
+//      Silicon M1-M4 does not expose SVE).
 
 // =============================================================================
 // Scalar/Portable Fallback Implementations
@@ -824,48 +675,6 @@ fn u32x8_from_bitmask_scalar(mask: u8) -> u32x8 {
     }
     u32x8::from(values)
 }
-
-#[allow(dead_code)]
-#[inline]
-fn shuffle_u32x8_scalar(input: u32x8, indices: u32x8) -> u32x8 {
-    let arr = input.to_array();
-    let idx = indices.to_array();
-    let mut result = [0u32; 8];
-    for i in 0..8 {
-        result[i] = arr[(idx[i] & 7) as usize];
-    }
-    u32x8::from(result)
-}
-
-#[allow(dead_code)]
-#[inline]
-fn shuffle_u32x4_scalar(input: u32x4, indices: u32x4) -> u32x4 {
-    let arr = input.to_array();
-    let idx = indices.to_array();
-    let mut result = [0u32; 4];
-    for i in 0..4 {
-        result[i] = arr[(idx[i] & 3) as usize];
-    }
-    u32x4::from(result)
-}
-
-#[allow(dead_code)]
-#[inline]
-fn shuffle_u8x16_scalar(input: u8x16, indices: u8x16) -> u8x16 {
-    let arr = input.to_array();
-    let idx = indices.to_array();
-    let mut result = [0u8; 16];
-    for i in 0..16 {
-        let index = idx[i] as usize;
-        result[i] = if index < 16 { arr[index] } else { 0 };
-    }
-    u8x16::from(result)
-}
-
-// =============================================================================
-// Scalar Mul/Div Implementations
-// =============================================================================
-
 
 // =============================================================================
 // Tests

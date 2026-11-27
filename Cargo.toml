@@ -1,8 +1,8 @@
 [package]
 name = "simd-lookup"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.75"  # Required for stable SIMD features
+rust-version = "1.89"  # Required by wide 1.7+
 
 # Crate metadata for crates.io
 description = "High-performance SIMD utilities for fast table lookups, compression and data processing"
@@ -25,11 +25,12 @@ exclude = [
     "BITPACKING_ANALYSIS.md",
     "CACHE_PROFILING.md",
     "SIMD_OPTIMIZATION_GUIDE.md",
+    "OSS_WIDE_PRs.md",
     ".github/",
 ]
 
 [dependencies]
-wide = "0.8"
+wide = "1.7"
 rustc-hash = "2.0"
 entropy-map = "1.1"
 

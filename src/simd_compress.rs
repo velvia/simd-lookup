@@ -78,7 +78,7 @@ use std::arch::is_x86_feature_detected;
 use std::arch::aarch64::*;
 
 use crate::wide_utils::{
-    SimdSplit, WideUtilsExt,
+    SimdSplit,
     SHUFFLE_COMPRESS_IDX_U8_HI, SHUFFLE_COMPRESS_IDX_U8_LO,
 };
 
