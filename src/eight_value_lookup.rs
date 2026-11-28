@@ -27,9 +27,7 @@ impl EightValueLookup {
         );
 
         let mut array = [0u32; 8];
-        for (i, &val) in values.iter().enumerate() {
-            array[i] = val;
-        }
+        array[..values.len()].copy_from_slice(values);
 
         Self {
             table: u32x8::from(array),
@@ -41,14 +39,43 @@ impl EightValueLookup {
     /// Returns the position (0-7) if found, or -1 if not found
     #[inline]
     pub fn find_position(&self, value: u32) -> i32 {
-        self.find_position_simd_impl(value)
+        if self.count == 0 {
+            return -1;
+        }
+
+        let eq_mask = self.table.simd_eq(u32x8::splat(value)).to_bitmask();
+        let valid_mask = (1u32 << self.count) - 1;
+        let masked = eq_mask & valid_mask;
+        if masked == 0 {
+            -1
+        } else {
+            masked.trailing_zeros() as i32
+        }
     }
 
     /// Find positions for multiple values at once using SIMD
     /// Returns an array of positions where each element is the position (0-7) or -1
     #[inline]
     pub fn find_positions_batch(&self, values: u32x8) -> [i32; 8] {
-        self.find_positions_batch_simd_impl(values)
+        if self.count == 0 {
+            return [-1; 8];
+        }
+
+        let table_values = self.table.to_array();
+        let mut result = [-1i32; 8];
+
+        for (table_pos, &table_val) in table_values[..self.count].iter().enumerate() {
+            let mut mask = values.simd_eq(u32x8::splat(table_val)).to_bitmask();
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                if result[lane] == -1 {
+                    result[lane] = table_pos as i32;
+                }
+                mask &= mask - 1;
+            }
+        }
+
+        result
     }
 
     /// Get the number of values in the lookup table
@@ -65,257 +92,6 @@ impl EightValueLookup {
     pub fn as_array(&self) -> [u32; 8] {
         self.table.to_array()
     }
-
-    /// Internal SIMD implementation for single value position lookup
-    #[inline]
-    fn find_position_simd_impl(&self, value: u32) -> i32 {
-        if self.count == 0 {
-            return -1;
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.find_position_simd_avx2(value)
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        {
-            self.find_position_simd_neon(value)
-        }
-
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            // Fallback to scalar
-            let table_array = self.table.to_array();
-            for i in 0..self.count {
-                if table_array[i] == value {
-                    return i as i32;
-                }
-            }
-            -1
-        }
-    }
-
-    /// Internal SIMD implementation for batch position lookup
-    #[inline]
-    fn find_positions_batch_simd_impl(&self, values: u32x8) -> [i32; 8] {
-        if self.count == 0 {
-            return [-1; 8];
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.find_positions_batch_simd_avx2(values)
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        {
-            self.find_positions_batch_simd_neon(values)
-        }
-
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            // Fallback to scalar
-            let values_array = values.to_array();
-            let table_array = self.table.to_array();
-            let mut result = [-1i32; 8];
-
-            for i in 0..8 {
-                for j in 0..self.count {
-                    if values_array[i] == table_array[j] {
-                        result[i] = j as i32;
-                        break;
-                    }
-                }
-            }
-
-            result
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn find_position_simd_avx2(&self, value: u32) -> i32 {
-        unsafe {
-            use std::arch::x86_64::*;
-
-            if is_x86_feature_detected!("avx2") {
-                // Broadcast the input value to all lanes
-                let input_vec = _mm256_set1_epi32(value as i32);
-
-                // Load our table values
-                let table_values = self.table.to_array();
-                let table_vec = _mm256_loadu_si256(table_values.as_ptr() as *const __m256i);
-
-                // Compare all lanes at once
-                let cmp_result = _mm256_cmpeq_epi32(input_vec, table_vec);
-
-                // Extract the comparison mask
-                let mask = _mm256_movemask_ps(_mm256_castsi256_ps(cmp_result));
-
-                // Create a mask for only the valid lanes (based on self.count)
-                let valid_mask = (1u32 << self.count) - 1;
-                let masked_result = (mask as u32) & valid_mask;
-
-                if masked_result == 0 {
-                    -1
-                } else {
-                    // Find the position of the first set bit (trailing zeros)
-                    masked_result.trailing_zeros() as i32
-                }
-            } else {
-                // Fallback to scalar if AVX2 not available
-                let table_array = self.table.to_array();
-                for i in 0..self.count {
-                    if table_array[i] == value {
-                        return i as i32;
-                    }
-                }
-                -1
-            }
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn find_positions_batch_simd_avx2(&self, values: u32x8) -> [i32; 8] {
-        unsafe {
-            use std::arch::x86_64::*;
-
-            if is_x86_feature_detected!("avx2") {
-                let values_array = values.to_array();
-                let input_vec = _mm256_loadu_si256(values_array.as_ptr() as *const __m256i);
-
-                let table_values = self.table.to_array();
-                // Note: table_vec loaded for potential future SIMD optimization
-                let _table_vec = _mm256_loadu_si256(table_values.as_ptr() as *const __m256i);
-
-                let mut result = [-1i32; 8];
-
-                // For each table position, check which input values match
-                for table_pos in 0..self.count {
-                    // Broadcast current table value to all lanes
-                    let table_broadcast = _mm256_set1_epi32(table_values[table_pos] as i32);
-
-                    // Compare with all input values
-                    let cmp_result = _mm256_cmpeq_epi32(input_vec, table_broadcast);
-
-                    // Extract mask and update results
-                    let mask = _mm256_movemask_ps(_mm256_castsi256_ps(cmp_result));
-
-                    for i in 0..8 {
-                        if (mask & (1 << i)) != 0 && result[i] == -1 {
-                            // First match for this input value
-                            result[i] = table_pos as i32;
-                        }
-                    }
-                }
-
-                result
-            } else {
-                // Fallback to scalar
-                let values_array = values.to_array();
-                let table_array = self.table.to_array();
-                let mut result = [-1i32; 8];
-
-                for i in 0..8 {
-                    for j in 0..self.count {
-                        if values_array[i] == table_array[j] {
-                            result[i] = j as i32;
-                            break;
-                        }
-                    }
-                }
-
-                result
-            }
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn find_position_simd_neon(&self, value: u32) -> i32 {
-        unsafe {
-            use std::arch::aarch64::*;
-
-            // Load our table values (2 NEON vectors of 4 u32 each)
-            let table_values = self.table.to_array();
-            let table_vec1 = vld1q_u32(table_values.as_ptr());
-            let table_vec2 = vld1q_u32(table_values.as_ptr().add(4));
-
-            // Broadcast the input value
-            let input_vec = vdupq_n_u32(value);
-
-            // Compare with both halves
-            let cmp1 = vceqq_u32(input_vec, table_vec1);
-            let cmp2 = vceqq_u32(input_vec, table_vec2);
-
-            // Convert to arrays to find position
-            let cmp1_array: [u32; 4] = std::mem::transmute(cmp1);
-            let cmp2_array: [u32; 4] = std::mem::transmute(cmp2);
-
-            // Check first half
-            for i in 0..4.min(self.count) {
-                if cmp1_array[i] != 0 {
-                    return i as i32;
-                }
-            }
-
-            // Check second half if needed
-            if self.count > 4 {
-                for i in 0..(self.count - 4) {
-                    if cmp2_array[i] != 0 {
-                        return (i + 4) as i32;
-                    }
-                }
-            }
-
-            -1
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline]
-    fn find_positions_batch_simd_neon(&self, values: u32x8) -> [i32; 8] {
-        unsafe {
-            use std::arch::aarch64::*;
-
-            let values_array = values.to_array();
-            let input_vec1 = vld1q_u32(values_array.as_ptr());
-            let input_vec2 = vld1q_u32(values_array.as_ptr().add(4));
-
-            let table_values = self.table.to_array();
-
-            let mut result = [-1i32; 8];
-
-            // Check each table position against all input values
-            for table_pos in 0..self.count {
-                let table_broadcast = vdupq_n_u32(table_values[table_pos]);
-
-                let cmp1 = vceqq_u32(input_vec1, table_broadcast);
-                let cmp2 = vceqq_u32(input_vec2, table_broadcast);
-
-                let cmp1_array: [u32; 4] = std::mem::transmute(cmp1);
-                let cmp2_array: [u32; 4] = std::mem::transmute(cmp2);
-
-                // Update results for first half
-                for i in 0..4 {
-                    if cmp1_array[i] != 0 && result[i] == -1 {
-                        result[i] = table_pos as i32;
-                    }
-                }
-
-                // Update results for second half
-                for i in 0..4 {
-                    if cmp2_array[i] != 0 && result[i + 4] == -1 {
-                        result[i + 4] = table_pos as i32;
-                    }
-                }
-            }
-
-            result
-        }
-    }
 }
 
 #[cfg(test)]
@@ -330,6 +106,7 @@ mod tests {
         assert_eq!(lookup.find_position(20), 1);
         assert_eq!(lookup.find_position(30), 2);
         assert_eq!(lookup.find_position(40), 3);
+        assert_eq!(lookup.find_position(0), -1); // padding zeros must not match
         assert_eq!(lookup.find_position(5), -1);
         assert_eq!(lookup.find_position(50), -1);
     }

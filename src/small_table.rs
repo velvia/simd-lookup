@@ -8,15 +8,13 @@
 //! **`Table64` is primarily optimized for ARM NEON** and provides excellent performance on Apple Silicon
 //! and other ARMv8+ CPUs. It also supports Intel AVX-512 on newer CPUs.
 //!
-//! ### ARM aarch64 (Primary Optimization Target)
-//! - **Optimal**: Uses ARM NEON `TBL4` instruction (`vqtbl4q_u8`)
-//!   - Native hardware support on all ARMv8+ CPUs (including Apple M1/M2/M3)
-//!   - Extremely efficient single-instruction 64-byte table lookup
-//!   - No fallback needed - full SIMD acceleration on ARM
-//!   - The `TBL4` instruction can perform 64-entry lookups in a single operation
+//! ### ARM aarch64 (Primary Optimization Target) & Portable Targets
+//! - **Optimal on aarch64**: Delegates to `wide::ShuffleExt` (`[u8x16; 4]::shuffle`), which lowers
+//!   directly to ARM NEON `TBL4` (`vqtbl4q_u8`) with zero `unsafe`
+//! - **Portable targets (WASM SIMD128, RISC-V, etc.)**: Uses `wide::ShuffleExt` fallback
 //!
 //! ### Intel x86_64
-//! - **Optimal**: Requires **AVX512BW** + **AVX512VBMI**
+//! - **Optimal**: Runtime-dispatched **AVX512BW** + **AVX512VBMI**
 //!   - Uses `VPERMB` instruction (`_mm512_permutexvar_epi8`) for 64-byte table lookups
 //!   - Available on: Intel Ice Lake, Tiger Lake, and later (not available on Skylake-X)
 //!   - Fallback: Scalar lookup (works on all x86_64 CPUs)
@@ -37,8 +35,8 @@ use crate::wide_utils::WideUtilsExt;
 use std::fmt;
 use wide::{u8x16, u16x16, u32x16};
 
-#[cfg(target_arch = "aarch64")]
-use core::arch::aarch64::{uint8x16x4_t, vld1q_u8, vqtbl4q_u8, vst1q_u8};
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+use wide::ShuffleExt;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use core::arch::x86_64::{
@@ -73,14 +71,15 @@ use std::arch::is_x86_feature_detected as det;
 ///
 /// Use [`lookup_one_2d`](Self::lookup_one_2d) to perform lookups using (row, column) coordinates.
 pub struct Table64 {
-    #[cfg(target_arch = "aarch64")]
-    neon_tbl: uint8x16x4_t,
+    /// On aarch64 (NEON `vqtbl4q_u8`) and portable targets, delegate to `wide::ShuffleExt`.
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    table: [u8x16; 4],
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     bytes: [u8; 64],
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    zmm: Option<__m512i>, // preloaded 64B table for AVX-512VBMI
+    zmm: Option<__m512i>, // preloaded 64B table for runtime-dispatched AVX-512VBMI
 }
 
 impl Table64 {
@@ -100,16 +99,10 @@ impl Table64 {
             Self { bytes: *table, zmm }
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         {
             Self {
-                neon_tbl: unsafe {
-                    let t0 = vld1q_u8(table.as_ptr());
-                    let t1 = vld1q_u8(table.as_ptr().add(16));
-                    let t2 = vld1q_u8(table.as_ptr().add(32));
-                    let t3 = vld1q_u8(table.as_ptr().add(48));
-                    uint8x16x4_t(t0, t1, t2, t3)
-                },
+                table: wide::bytemuck::cast::<[u8; 64], [u8x16; 4]>(*table),
             }
         }
     }
@@ -118,13 +111,9 @@ impl Table64 {
     /// Returns a `u8x16` with the looked-up values.
     #[inline]
     pub fn lookup_one(&self, idx: u8x16) -> u8x16 {
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            let i = vld1q_u8(idx.as_array().as_ptr());
-            let r = vqtbl4q_u8(self.neon_tbl, i);
-            let mut out = [0u8; 16];
-            vst1q_u8(out.as_mut_ptr(), r);
-            u8x16::from(out)
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            self.table.shuffle(idx)
         }
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -148,11 +137,6 @@ impl Table64 {
                 scalar_lookup_1x16(&self.bytes, idx)
             }
         }
-
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
-        compile_error!(
-            "Table64::lookup_one is implemented for aarch64 (NEON) and x86/x86_64 (AVX-512VBMI)."
-        );
     }
 
     /// 2D lookup: treats the 64-entry table as an 8×8 row-major matrix.
@@ -196,16 +180,9 @@ impl Table64 {
     /// This extracts the data from platform-specific storage.
     #[inline]
     fn as_bytes(&self) -> [u8; 64] {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         {
-            unsafe {
-                let mut bytes = [0u8; 64];
-                vst1q_u8(bytes.as_mut_ptr(), self.neon_tbl.0);
-                vst1q_u8(bytes.as_mut_ptr().add(16), self.neon_tbl.1);
-                vst1q_u8(bytes.as_mut_ptr().add(32), self.neon_tbl.2);
-                vst1q_u8(bytes.as_mut_ptr().add(48), self.neon_tbl.3);
-                bytes
-            }
+            wide::bytemuck::cast::<[u8x16; 4], [u8; 64]>(self.table)
         }
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -221,19 +198,10 @@ impl Table64 {
     pub fn lookup(&self, idx: &[u8x16], out: &mut [u8x16]) {
         assert_eq!(idx.len(), out.len());
 
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            // Treat &[u8x16] as a flat &[u8] for direct loads/stores.
-            let idx_bytes = idx.as_ptr() as *const u8;
-            let out_bytes = out.as_mut_ptr() as *mut u8;
-
-            for b in 0..idx.len() {
-                let i_ptr = idx_bytes.add(b * 16);
-                let o_ptr = out_bytes.add(b * 16);
-
-                let i = vld1q_u8(i_ptr);
-                let r = vqtbl4q_u8(self.neon_tbl, i); // 64-entry dynamic table
-                vst1q_u8(o_ptr, r);
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            for (i, o) in idx.iter().zip(out.iter_mut()) {
+                *o = self.table.shuffle(*i);
             }
         }
 
@@ -259,11 +227,6 @@ impl Table64 {
                 out[k] = scalar_lookup_1x16(&self.bytes, idx[k]);
             }
         }
-
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
-        compile_error!(
-            "Table64::lookup is implemented for aarch64 (NEON) and x86/x86_64 (AVX-512VBMI)."
-        );
     }
 }
 

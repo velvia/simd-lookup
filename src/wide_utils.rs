@@ -51,11 +51,10 @@ pub static SHUFFLE_COMPRESS_IDX_U32X8: [[u32; 8]; 256] = {
     table
 };
 
-/// Get compress indices as u32x8 (zero-cost transmute from array)
+/// Get compress indices as u32x8 (zero-cost construction from static table)
 #[inline(always)]
 pub fn get_compress_indices_u32x8(mask: u8) -> u32x8 {
-    // Safety: [u32; 8] has same size and alignment as u32x8
-    unsafe { std::mem::transmute(SHUFFLE_COMPRESS_IDX_U32X8[mask as usize]) }
+    u32x8::new(SHUFFLE_COMPRESS_IDX_U32X8[mask as usize])
 }
 
 /// Legacy alias for backwards compatibility
@@ -174,15 +173,8 @@ impl SimdSplit for u32x16 {
 
     #[inline(always)]
     fn split_low_high(self) -> (u32x8, u32x8) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx512f") {
-                return unsafe { split_u32x16_avx512(self) };
-            }
-        }
-
-        // Fallback: use pointer casting (zero-copy)
-        split_u32x16_cast(self)
+        let [lo, hi]: [u32x8; 2] = wide::bytemuck::cast(self);
+        (lo, hi)
     }
 }
 
@@ -191,15 +183,8 @@ impl SimdSplit for u64x8 {
 
     #[inline(always)]
     fn split_low_high(self) -> (u64x4, u64x4) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx512f") {
-                return unsafe { split_u64x8_avx512(self) };
-            }
-        }
-
-        // Fallback: use pointer casting
-        split_u64x8_cast(self)
+        let [lo, hi]: [u64x4; 2] = wide::bytemuck::cast(self);
+        (lo, hi)
     }
 }
 
@@ -346,36 +331,6 @@ use std::arch::x86_64::*;
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::is_x86_feature_detected;
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx512f")]
-unsafe fn split_u32x16_avx512(input: u32x16) -> (u32x8, u32x8) {
-    unsafe {
-        let raw = std::mem::transmute::<u32x16, __m512i>(input);
-        let lo = _mm512_castsi512_si256(raw);
-        let hi = _mm512_extracti64x4_epi64(raw, 1);
-        (
-            std::mem::transmute::<__m256i, u32x8>(lo),
-            std::mem::transmute::<__m256i, u32x8>(hi),
-        )
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx512f")]
-unsafe fn split_u64x8_avx512(input: u64x8) -> (u64x4, u64x4) {
-    unsafe {
-        let raw = std::mem::transmute::<u64x8, __m512i>(input);
-        let lo = _mm512_castsi512_si256(raw);
-        let hi = _mm512_extracti64x4_epi64(raw, 1);
-        (
-            std::mem::transmute::<__m256i, u64x4>(lo),
-            std::mem::transmute::<__m256i, u64x4>(hi),
-        )
-    }
-}
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -627,20 +582,6 @@ unsafe fn u32x8_from_bitmask_neon(mask: u8) -> u32x8 {
 // =============================================================================
 // Scalar/Portable Fallback Implementations
 // =============================================================================
-
-#[inline(always)]
-fn split_u32x16_cast(input: u32x16) -> (u32x8, u32x8) {
-    // True zero-copy: (u32x8, u32x8) has identical layout to u32x16
-    // Safety: Both are 64 bytes of contiguous u32 values
-    unsafe { std::mem::transmute(input) }
-}
-
-#[inline(always)]
-fn split_u64x8_cast(input: u64x8) -> (u64x4, u64x4) {
-    // True zero-copy: (u64x4, u64x4) has identical layout to u64x8
-    // Safety: Both are 64 bytes of contiguous u64 values
-    unsafe { std::mem::transmute(input) }
-}
 
 #[allow(dead_code)]
 #[inline]

@@ -68,6 +68,9 @@
 
 use wide::{u8x16, u32x8, u32x16};
 
+#[cfg(target_arch = "aarch64")]
+use wide::ShuffleExt;
+
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
@@ -154,7 +157,7 @@ pub fn compress_u32x8(data: u32x8, mask: u8) -> (u32x8, usize) {
     #[cfg(target_arch = "aarch64")]
     {
         // Use NEON TBL-based shuffle with byte-level indices
-        let result = unsafe { compress_u32x8_neon_vec(data, mask) };
+        let result = compress_u32x8_neon_vec(data, mask);
         return (result, count);
     }
 
@@ -193,16 +196,11 @@ unsafe fn compress_u32x8_avx512(data: u32x8, mask: u8) -> u32x8 {
 // =============================================================================
 
 /// Byte-level shuffle indices for NEON TBL-based u32x8 compress.
-/// Stored as (u8x16, u8x16) pairs for proper alignment and zero-cost transmute.
+/// Stored as (u8x16, u8x16) pairs for proper alignment and zero-cost NEON access.
 /// Each entry contains byte indices (0-31) that shuffle selected u32 elements to the front.
 #[cfg(target_arch = "aarch64")]
 static COMPRESS_BYTE_IDX_U32X8: [(u8x16, u8x16); 256] = {
-    // Safety: u8x16 is repr(transparent) over [u8; 16], so transmute is safe
-    const fn arr_to_u8x16(arr: [u8; 16]) -> u8x16 {
-        unsafe { std::mem::transmute(arr) }
-    }
-
-    let mut table: [(u8x16, u8x16); 256] = [(arr_to_u8x16([0u8; 16]), arr_to_u8x16([0u8; 16])); 256];
+    let mut table: [(u8x16, u8x16); 256] = [(u8x16::new([0u8; 16]), u8x16::new([0u8; 16])); 256];
     let mut mask = 0usize;
     while mask < 256 {
         let mut indices_lo = [0u8; 16];
@@ -230,7 +228,7 @@ static COMPRESS_BYTE_IDX_U32X8: [(u8x16, u8x16); 256] = {
             }
             src_pos += 1;
         }
-        table[mask] = (arr_to_u8x16(indices_lo), arr_to_u8x16(indices_hi));
+        table[mask] = (u8x16::new(indices_lo), u8x16::new(indices_hi));
         mask += 1;
     }
     table
@@ -246,13 +244,12 @@ unsafe fn compress_store_u32x8_neon(data: u32x8, mask: u8, _count: usize, dest: 
     unsafe {
         let (idx_lo, idx_hi) = COMPRESS_BYTE_IDX_U32X8[mask as usize];
 
-        // Zero-cost transmute u32x8 to (u8x16, u8x16) for TBL2
-        let (data_lo, data_hi): (u8x16, u8x16) = std::mem::transmute(data);
-        let tables = uint8x16x2_t(std::mem::transmute(data_lo), std::mem::transmute(data_hi));
+        let [data_lo, data_hi]: [u8x16; 2] = wide::bytemuck::cast(data);
+        let tables = uint8x16x2_t(data_lo.into(), data_hi.into());
 
         // TBL2 shuffle both halves
-        let result_lo = vqtbl2q_u8(tables, std::mem::transmute(idx_lo));
-        let result_hi = vqtbl2q_u8(tables, std::mem::transmute(idx_hi));
+        let result_lo = vqtbl2q_u8(tables, idx_lo.into());
+        let result_hi = vqtbl2q_u8(tables, idx_hi.into());
 
         // Store full 32 bytes directly
         let dest_ptr = dest.as_mut_ptr() as *mut u8;
@@ -264,25 +261,10 @@ unsafe fn compress_store_u32x8_neon(data: u32x8, mask: u8, _count: usize, dest: 
 /// NEON-optimized compress for u32x8 returning a vector.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-#[target_feature(enable = "neon")]
-unsafe fn compress_u32x8_neon_vec(data: u32x8, mask: u8) -> u32x8 {
-    unsafe {
-        let (idx_lo, idx_hi) = COMPRESS_BYTE_IDX_U32X8[mask as usize];
-
-        // Zero-cost transmute u32x8 to (u8x16, u8x16) for TBL2
-        let (data_lo, data_hi): (u8x16, u8x16) = std::mem::transmute(data);
-        let tables = uint8x16x2_t(std::mem::transmute(data_lo), std::mem::transmute(data_hi));
-
-        // Shuffle both halves
-        let result_lo = vqtbl2q_u8(tables, std::mem::transmute(idx_lo));
-        let result_hi = vqtbl2q_u8(tables, std::mem::transmute(idx_hi));
-
-        // Transmute results directly to u8x16, then combine into u32x8
-        let lo: u8x16 = std::mem::transmute(result_lo);
-        let hi: u8x16 = std::mem::transmute(result_hi);
-
-        std::mem::transmute((lo, hi))
-    }
+fn compress_u32x8_neon_vec(data: u32x8, mask: u8) -> u32x8 {
+    let (idx_lo, idx_hi) = COMPRESS_BYTE_IDX_U32X8[mask as usize];
+    let halves: [u8x16; 2] = wide::bytemuck::cast(data);
+    wide::bytemuck::cast::<[u8x16; 2], u32x8>([halves.shuffle(idx_lo), halves.shuffle(idx_hi)])
 }
 
 /// Gather-style compress for u32x8 - direct indexed writes to destination.
@@ -516,16 +498,11 @@ unsafe fn compress_u8x16_avx512(data: u8x16, mask: u16) -> u8x16 {
 // =============================================================================
 
 /// Precomputed 16-byte shuffle indices for NEON TBL-based u8x16 compress.
-/// Stored as u8x16 for proper alignment and zero-cost transmute to NEON registers.
+/// Stored as u8x16 for proper alignment and zero-cost NEON access.
 /// Each entry contains byte indices that shuffle selected bytes to the front.
 #[cfg(target_arch = "aarch64")]
 static COMPRESS_BYTE_IDX_U8X16: [u8x16; 65536] = {
-    // Safety: u8x16 is repr(transparent) over [u8; 16], so transmute is safe
-    const fn arr_to_u8x16(arr: [u8; 16]) -> u8x16 {
-        unsafe { std::mem::transmute(arr) }
-    }
-
-    let mut table: [u8x16; 65536] = [arr_to_u8x16([0u8; 16]); 65536];
+    let mut table: [u8x16; 65536] = [u8x16::new([0u8; 16]); 65536];
     let mut mask = 0usize;
     while mask < 65536 {
         let mut indices = [0u8; 16];
@@ -539,7 +516,7 @@ static COMPRESS_BYTE_IDX_U8X16: [u8x16; 65536] = {
             src_pos += 1;
         }
         // Fill remaining with 0 (safe filler)
-        table[mask] = arr_to_u8x16(indices);
+        table[mask] = u8x16::new(indices);
         mask += 1;
     }
     table
@@ -553,14 +530,7 @@ static COMPRESS_BYTE_IDX_U8X16: [u8x16; 65536] = {
 #[target_feature(enable = "neon")]
 unsafe fn compress_store_u8x16_neon(data: u8x16, mask: u16, _count: usize, dest: &mut [u8]) {
     unsafe {
-        // Zero-cost transmutes - no load instructions needed
-        let data_vec: uint8x16_t = std::mem::transmute(data);
-        let idx_vec: uint8x16_t = std::mem::transmute(COMPRESS_BYTE_IDX_U8X16[mask as usize]);
-
-        // Single TBL instruction shuffles all 16 bytes
-        let result = vqtbl1q_u8(data_vec, idx_vec);
-
-        // Store full 16 bytes directly
+        let result = vqtbl1q_u8(data.into(), COMPRESS_BYTE_IDX_U8X16[mask as usize].into());
         vst1q_u8(dest.as_mut_ptr(), result);
     }
 }
