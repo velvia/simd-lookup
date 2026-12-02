@@ -385,9 +385,9 @@ impl Table2dU8xU8 {
     /// - `rows`: Row indices (0..num_rows) for each of the 16 lanes
     /// - `cols`: Column indices (0..num_cols) for each of the 16 lanes
     ///
-    /// # Safety
+    /// # Safety / Preconditions
     /// In debug mode, asserts that all indices are in bounds.
-    /// In release mode, out-of-bounds access is undefined behavior.
+    /// In release mode, out-of-bounds indices are undefined behavior on AVX-512.
     #[inline]
     pub fn lookup_one(&self, rows: u8x16, cols: u8x16) -> u8x16 {
         // Widen u8x16 → u16x16 for arithmetic

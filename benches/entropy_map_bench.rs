@@ -1,8 +1,63 @@
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use rand::prelude::*;
+use rustc_hash::FxHashMap;
 use simd_lookup::entropy_map_lookup::{EntropyMapBitpackedLookup, EntropyMapLookup};
-use simd_lookup::lookup::{HashLookup, Lookup};
 use std::time::Instant;
+
+struct HashLookup {
+    map: FxHashMap<u32, u8>,
+}
+
+impl HashLookup {
+    fn new(entries: &[(u32, u8)]) -> Self {
+        let mut map = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+        for &(k, v) in entries {
+            map.insert(k, v);
+        }
+        Self { map }
+    }
+
+    #[inline]
+    fn lookup(&self, key: u32) -> u8 {
+        self.map.get(&key).copied().unwrap_or(0)
+    }
+
+    fn lookup_batch(&self, keys: &[u32], out: &mut [u8]) {
+        for (&k, o) in keys.iter().zip(out.iter_mut()) {
+            *o = self.lookup(k);
+        }
+    }
+}
+
+struct ScalarLookup<'a> {
+    table: &'a [u8],
+}
+
+impl<'a> ScalarLookup<'a> {
+    fn from_table(table: &'a [u8]) -> Self {
+        Self { table }
+    }
+
+    #[inline]
+    fn lookup(&self, key: u32) -> u8 {
+        self.table.get(key as usize).copied().unwrap_or(0)
+    }
+
+    fn lookup_batch(&self, keys: &[u32], out: &mut [u8]) {
+        for (&k, o) in keys.iter().zip(out.iter_mut()) {
+            *o = self.lookup(k);
+        }
+    }
+}
+
+fn create_scalar_lookup_table(entries: &[(u32, u8)]) -> Vec<u8> {
+    let max_key = entries.iter().map(|&(k, _)| k as usize).max().unwrap_or(0);
+    let mut table = vec![0u8; max_key + 1];
+    for &(k, v) in entries {
+        table[k as usize] = v;
+    }
+    table
+}
 
 /// Create sparse entries for benchmarking
 fn create_sparse_entries(size: usize, density_percent: f32) -> Vec<(u32, u8)> {
@@ -58,8 +113,8 @@ fn bench_construction_time(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("scalar", size), &size, |b, _| {
             b.iter(|| {
                 let lookup_table =
-                    simd_lookup::lookup::create_scalar_lookup_table(black_box(&entries));
-                let _lookup = simd_lookup::lookup::ScalarLookup::from_table(&lookup_table);
+                    create_scalar_lookup_table(black_box(&entries));
+                let _lookup = ScalarLookup::from_table(&lookup_table);
             })
         });
 
@@ -101,8 +156,8 @@ fn bench_large_table_lookup(c: &mut Criterion) {
 
     // Build all lookup structures
     let hash_lookup = HashLookup::new(&entries);
-    let lookup_table = simd_lookup::lookup::create_scalar_lookup_table(&entries);
-    let scalar_lookup = simd_lookup::lookup::ScalarLookup::from_table(&lookup_table);
+    let lookup_table = create_scalar_lookup_table(&entries);
+    let scalar_lookup = ScalarLookup::from_table(&lookup_table);
     let (entropy_dict_lookup, dict_construction_time) = EntropyMapLookup::new(&entries);
     let (entropy_bitpacked_lookup, bitpacked_construction_time) =
         EntropyMapBitpackedLookup::new(&entries);
@@ -161,8 +216,8 @@ fn bench_large_table_single_lookup(c: &mut Criterion) {
 
     // Build all lookup structures
     let hash_lookup = HashLookup::new(&entries);
-    let lookup_table = simd_lookup::lookup::create_scalar_lookup_table(&entries);
-    let scalar_lookup = simd_lookup::lookup::ScalarLookup::from_table(&lookup_table);
+    let lookup_table = create_scalar_lookup_table(&entries);
+    let scalar_lookup = ScalarLookup::from_table(&lookup_table);
     let (entropy_dict_lookup, _) = EntropyMapLookup::new(&entries);
     let (entropy_bitpacked_lookup, _) = EntropyMapBitpackedLookup::new(&entries);
 

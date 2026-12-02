@@ -4,9 +4,9 @@ High-performance SIMD utilities for fast table lookups, compression and data pro
 
 ## Features
 
-- **Cross-platform SIMD**: Automatic dispatch to optimal implementation (AVX-512, AVX2, NEON)
-- **Zero-cost abstractions**: Thin wrappers over platform intrinsics via the `wide` crate
-- **Comprehensive utilities**: Compress, shuffle, widen, split, and bitmask operations
+- **Cross-platform SIMD**: Runtime dispatch on `x86_64` (AVX-512 / AVX2) and safe `wide 1.7` abstractions on `aarch64` (NEON) and portable targets
+- **Zero-cost abstractions**: Built on `wide >= 1.7` (MSRV: Rust `1.89`)
+- **Comprehensive utilities**: Compress, gather, 64B/64KB small tables, widen, split, and bitmask operations
 
 ## CPU Feature Requirements
 
@@ -58,6 +58,8 @@ features (Ice Lake+).
 
 #### SIMD Gather Operations (`simd_gather` module)
 
+> **Warning:** Gather functions assume callers have already verified index bounds (unchecked on AVX-512; see module RustDoc for details, including the 3-trailing-byte requirement for AVX-512 `u8` gathers).
+
 - **`gather_u32index_u8`**: Requires **AVX512F** + **AVX512BW**
   - Uses `VGATHERDPS` + `VPMOVDB` instructions
   - Available on: Intel Skylake-X (Xeon), Ice Lake, Tiger Lake, and later
@@ -71,11 +73,8 @@ features (Ice Lake+).
 #### Small Table Lookups (`small_table` module)
 
 - **`Table64`**: **Highly optimized for ARM NEON** (primary optimization target)
-  - **ARM aarch64 (Apple Silicon, etc.)**: Uses ARM NEON `TBL4` instruction (`vqtbl4q_u8`)
-    - Native hardware support on all ARMv8+ CPUs (including Apple M1/M2/M3)
-    - Extremely efficient single-instruction 64-byte table lookup
-    - No fallback needed - full SIMD acceleration on ARM
-  - **Intel x86_64**: Requires **AVX512BW** + **AVX512VBMI**
+  - **ARM aarch64 (Apple Silicon, etc.) & portable targets**: Delegates to `wide::ShuffleExt` (`[u8x16; 4]::shuffle`), which lowers directly to ARM NEON `TBL4` (`vqtbl4q_u8`) with zero `unsafe`, and works portably on WASM/RISC-V
+  - **Intel x86_64**: Runtime-dispatched **AVX512BW** + **AVX512VBMI**
     - Uses `VPERMB` instruction (`_mm512_permutexvar_epi8`) for 64-byte table lookups
     - Available on: Intel Ice Lake, Tiger Lake, and later (**not available on Skylake-X**)
     - Fallback: Scalar lookup (works on all x86_64 CPUs)
@@ -150,10 +149,9 @@ This enables fast direct NEON stores instead of variable-length copies.
 
 ### Shuffle/Permute Operations
 
-Variable-index shuffle using the same SIMD type for indices (zero-copy from lookup tables):
+Since `0.2.0` (`wide >= 1.7`), variable-index `.shuffle()`, `.shuffle_zeroing()`, and `.shuffle_wrapping()` are inherent methods on `wide`'s SIMD types (and `wide::ShuffleExt` handles 2–4 vector shuffles), so no `WideUtilsExt` import is needed:
 
 ```rust
-use simd_lookup::WideUtilsExt;
 use wide::u32x8;
 
 let data = u32x8::from([10, 20, 30, 40, 50, 60, 70, 80]);
@@ -163,15 +161,9 @@ let reversed = data.shuffle(indices);
 // reversed == [80, 70, 60, 50, 40, 30, 20, 10]
 ```
 
-| Type | AVX2 | NEON | Scalar |
-|------|------|------|--------|
-| `u32x8` | `VPERMD` | `TBL2` (byte-level) | Loop |
-| `u32x4` | — | `TBL` (byte-level) | Loop |
-| `u8x16` | `PSHUFB` | `TBL` | Loop |
-
 ### Vector Splitting (`SimdSplit` trait)
 
-Efficiently extract high/low halves of wide vectors:
+Zero-cost safe splitting via `wide::bytemuck::cast`:
 
 ```rust
 use simd_lookup::SimdSplit;
@@ -186,11 +178,6 @@ let (lo, hi) = data.split_low_high();
 let low_half = data.low_half();
 let high_half = data.high_half();
 ```
-
-| Type | AVX-512 | Fallback |
-|------|---------|----------|
-| `u32x16 → u32x8` | `_mm512_extracti64x4_epi64` | Array slicing |
-| `u64x8 → u64x4` | `_mm512_extracti64x4_epi64` | Array slicing |
 
 ### Widening Operations
 
@@ -295,8 +282,7 @@ The NEON compress operations achieve **exceptional throughput** through optimize
 | `compress_store_u32x16` | **~5.3 Gelem/s** | ~5-6× faster |
 
 **Key optimizations:**
-- **Direct NEON stores**: Uses `vst1q_u8` to write full vectors instead of variable-length copies
-- **Single TBL instruction**: `compress_store_u8x16` uses one `vqtbl1q_u8` for 16-byte shuffle
+- **Zero-unsafe NEON shuffles via `wide 1.7`**: `compress_store_u8x16` uses `u8x16::shuffle` (`vqtbl1q_u8`) and `compress_store_u32x8` uses `[u8x16; 2]::shuffle` (`vqtbl2q_u8`) with direct fixed-width slice copies
 - **Precomputed byte indices**: Lookup tables eliminate runtime index computation
 - **No branches**: Mask-dependent branching eliminated entirely
 
@@ -306,13 +292,13 @@ This enables the fast path—the mask is unknown at compile time, so callers sho
 ### General Performance Notes
 
 - **AVX-512**: Native compress instructions (`VPCOMPRESSD`, `VPCOMPRESSB`) are ~3-5× faster than shuffle-based fallback
-- **NEON u32 shuffle**: Uses `TBL`/`TBL2` with byte-level indexing (converts u32 indices to byte offsets)
+- **NEON u32 shuffle**: Uses `TBL`/`TBL2` with byte-level indexing via `wide::ShuffleExt`
 - **Bitmask expansion**: Parallel `vceq`/`vmovl` chain replaces scalar loop
 - **Lookup tables**:
   - u32x8 compress indices: 256×8×4 = 8KB (fits in L1 cache)
   - u32x8 byte indices for NEON: 256×32 = 8KB (fits in L1 cache)
   - u8x16 compress indices for NEON: 65536×16 = 1MB (may cause cache pressure on hot paths)
-- **SimdSplit**: AVX-512 uses single extract instruction; fallback is zero-cost transmute
+- **SimdSplit**: Safe zero-cost `wide::bytemuck::cast` on all architectures
 
 ## TODO list
 

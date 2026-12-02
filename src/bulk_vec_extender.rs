@@ -61,7 +61,14 @@ use wide::u8x16;
 ///
 /// Benchmarks show `Vec::push()` can cost 35% of total performance in hot loops,
 /// even with pre-allocation. This trait eliminates that overhead.
-pub trait BulkVecExtender<T> {
+///
+/// # Overwrite Contract
+///
+/// `T: Copy` ensures no destructor runs on unwritten slots if the guard drops early or unwinds.
+/// Newly extended slots are uninitialized until written, so callers must overwrite elements
+/// before reading them (and call [`BulkExtendGuard::set_written`] if fewer than
+/// `elements_to_write` elements were written).
+pub trait BulkVecExtender<T: Copy> {
     /// Returns a RAII guard that extends the Vec and automatically finalizes on drop.
     ///
     /// This is the preferred method for most use cases as it avoids borrow checker issues
@@ -108,21 +115,22 @@ pub trait BulkVecExtender<T> {
 /// write all elements, you don't need to do anything special.
 ///
 /// Use `set_written()` if you wrote fewer elements than the slice length.
-pub struct BulkExtendGuard<'a, T> {
+pub struct BulkExtendGuard<'a, T: Copy> {
     vec: &'a mut Vec<T>,
     original_len: usize,
     extended_by: usize,
     written: usize,
 }
 
-impl<'a, T> BulkExtendGuard<'a, T> {
+impl<'a, T: Copy> BulkExtendGuard<'a, T> {
     /// Creates a new guard, extending the vec by `elements_to_write` elements.
     #[inline(always)]
     fn new(vec: &'a mut Vec<T>, elements_to_write: usize) -> Self {
         let original_len = vec.len();
         let new_len = original_len + elements_to_write;
         vec.reserve(elements_to_write);
-        // Safety: we will finalize to the correct length on drop
+        // Safety: T: Copy (no Drop), capacity is reserved, and the caller overwrites
+        // written slots before reading them; Drop truncates to original_len + written.
         unsafe {
             vec.set_len(new_len);
         }
@@ -150,7 +158,7 @@ impl<'a, T> BulkExtendGuard<'a, T> {
     }
 }
 
-impl<T> Deref for BulkExtendGuard<'_, T> {
+impl<T: Copy> Deref for BulkExtendGuard<'_, T> {
     type Target = [T];
 
     #[inline(always)]
@@ -159,21 +167,21 @@ impl<T> Deref for BulkExtendGuard<'_, T> {
     }
 }
 
-impl<T> DerefMut for BulkExtendGuard<'_, T> {
+impl<T: Copy> DerefMut for BulkExtendGuard<'_, T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.vec[self.original_len..]
     }
 }
 
-impl<T> Drop for BulkExtendGuard<'_, T> {
+impl<T: Copy> Drop for BulkExtendGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         self.vec.truncate(self.original_len + self.written);
     }
 }
 
-impl<T> BulkVecExtender<T> for Vec<T> {
+impl<T: Copy> BulkVecExtender<T> for Vec<T> {
     #[inline(always)]
     fn bulk_extend_guard(&mut self, elements_to_write: usize) -> BulkExtendGuard<'_, T> {
         BulkExtendGuard::new(self, elements_to_write)

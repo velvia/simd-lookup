@@ -10,7 +10,17 @@ use simd_lookup::lookup_kernel::{
 use simd_lookup::{PipelinedSingleTableU32U8Lookup, compress_store_u8x16, compress_store_u32x16};
 use wide::{u8x16, u32x16};
 
-/// Create sparse entries for kernel benchmarks (same as lookup_bench.rs)
+/// Build a flat scalar lookup table from `(key, value)` entries (missing keys default to 0).
+fn create_scalar_lookup_table(entries: &[(u32, u8)]) -> Vec<u8> {
+    let max_key = entries.iter().map(|&(k, _)| k as usize).max().unwrap_or(0);
+    let mut table = vec![0u8; max_key + 1];
+    for &(k, v) in entries {
+        table[k as usize] = v;
+    }
+    table
+}
+
+/// Create sparse entries for kernel benchmarks
 /// Returns Vec<(u32, u8)> entries that can be converted to a lookup table
 fn create_sparse_entries_for_kernel(size: usize, density_percent: f32) -> Vec<(u32, u8)> {
     let num_entries = ((size as f32) * (density_percent / 100.0)) as usize;
@@ -67,7 +77,7 @@ fn bench_single_table_lookup(c: &mut Criterion) {
     );
     // Use the same table creation method as batch_lookup benchmark
     let entries = create_sparse_entries_for_kernel(table_size, density);
-    let lookup_table = simd_lookup::lookup::create_scalar_lookup_table(&entries);
+    let lookup_table = create_scalar_lookup_table(&entries);
     let lookup = SimdSingleTableU32U8Lookup::new(&lookup_table);
 
     // Create 1 million test values (divisible by chunk_size)
@@ -128,7 +138,7 @@ fn bench_pipelined_single_table_lookup(c: &mut Criterion) {
     );
     // Use the same table creation method as batch_lookup benchmark
     let entries = create_sparse_entries_for_kernel(table_size, density);
-    let lookup_table = simd_lookup::lookup::create_scalar_lookup_table(&entries);
+    let lookup_table = create_scalar_lookup_table(&entries);
     let lookup = PipelinedSingleTableU32U8Lookup::new(&lookup_table);
 
     // Create 1 million test values (divisible by chunk_size)
@@ -210,8 +220,8 @@ fn bench_dual_table_lookup(c: &mut Criterion) {
     // Use the same table creation method as batch_lookup benchmark
     let entries1 = create_sparse_entries_for_kernel(table_size, density);
     let entries2 = create_sparse_entries_for_kernel(table_size, density);
-    let lookup_table1 = simd_lookup::lookup::create_scalar_lookup_table(&entries1);
-    let lookup_table2 = simd_lookup::lookup::create_scalar_lookup_table(&entries2);
+    let lookup_table1 = create_scalar_lookup_table(&entries1);
+    let lookup_table2 = create_scalar_lookup_table(&entries2);
     let lookup = SimdDualTableU32U8Lookup::new(&lookup_table1, &lookup_table2);
 
     // Create 1 million test values (two sets, divisible by chunk_size)
@@ -281,7 +291,7 @@ fn bench_dual_table_lookup_v2(c: &mut Criterion) {
         table1_size, density
     );
     let entries1 = create_sparse_entries_for_kernel(table1_size, density);
-    let lookup_table1 = simd_lookup::lookup::create_scalar_lookup_table(&entries1);
+    let lookup_table1 = create_scalar_lookup_table(&entries1);
 
     // Create 1 million test values for table 1
     let num_values = 1_000_000;
@@ -302,7 +312,7 @@ fn bench_dual_table_lookup_v2(c: &mut Criterion) {
 
         println!("Creating lookup table 2: {} entries", table2_size);
         let entries2 = create_sparse_entries_for_kernel(table2_size, density);
-        let lookup_table2 = simd_lookup::lookup::create_scalar_lookup_table(&entries2);
+        let lookup_table2 = create_scalar_lookup_table(&entries2);
         let mut lookup = SimdDualTableU32U8LookupV2::new(&lookup_table1, &lookup_table2);
 
         // Create test values for table 2 (indices within table2_size)
@@ -372,7 +382,7 @@ fn bench_dual_table_lookup_v2_simple(c: &mut Criterion) {
         table1_size, density
     );
     let entries1 = create_sparse_entries_for_kernel(table1_size, density);
-    let lookup_table1 = simd_lookup::lookup::create_scalar_lookup_table(&entries1);
+    let lookup_table1 = create_scalar_lookup_table(&entries1);
 
     // Create 1 million test values for table 1
     let num_values = 1_000_000;
@@ -393,7 +403,7 @@ fn bench_dual_table_lookup_v2_simple(c: &mut Criterion) {
 
         println!("Creating lookup table 2 (simple): {} entries", table2_size);
         let entries2 = create_sparse_entries_for_kernel(table2_size, density);
-        let lookup_table2 = simd_lookup::lookup::create_scalar_lookup_table(&entries2);
+        let lookup_table2 = create_scalar_lookup_table(&entries2);
         let mut lookup = SimdDualTableU32U8LookupV2::new(&lookup_table1, &lookup_table2);
 
         // Create test values for table 2 (indices within table2_size)
@@ -451,7 +461,7 @@ fn bench_dual_table_with_hash(c: &mut Criterion) {
         table1_size, table1_density
     );
     let entries1 = create_sparse_entries_for_kernel(table1_size, table1_density);
-    let lookup_table1 = simd_lookup::lookup::create_scalar_lookup_table(&entries1);
+    let lookup_table1 = create_scalar_lookup_table(&entries1);
 
     // Create test values for table1
     let test_values1 = create_test_values(num_values, table1_size);

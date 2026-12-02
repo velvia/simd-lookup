@@ -108,6 +108,11 @@ use wide::{u8x16, u32x16};
 // =============================================================================
 // Public API
 // =============================================================================
+//
+// TODO: Add a SIMD-checked safe gather API (e.g. using
+// `indices.simd_lt(u32x16::splat(max_idx)).to_bitmask()`) so callers that
+// haven't pre-validated indices can get fast parallel bounds checking across
+// all 16 lanes without a scalar loop.
 
 /// Gather 16 bytes from memory using u32 indices.
 ///
@@ -116,13 +121,23 @@ use wide::{u8x16, u32x16};
 /// # Arguments
 /// * `indices` - Vector of 16 u32 indices
 /// * `base` - Base slice to gather from
-/// * `scale` - Scale factor applied to each index (1, 2, 4, or 8)
+/// * `scale` - Scale factor applied to each index (`1`, `2`, `4`, or `8`)
 ///
-/// # Safety
-/// The caller must ensure that `indices[i] * scale < base.len()` for all lanes.
-/// Out-of-bounds access is undefined behavior.
+/// # Safety / Preconditions
+/// **WARNING — unchecked on AVX-512:** This function assumes the caller has already
+/// validated all indices. Out-of-bounds indices cause **undefined behavior** (or
+/// segfaults) on `x86_64` AVX-512, and panic on the scalar fallback:
+/// - `scale` must be `1`, `2`, `4`, or `8`.
+/// - Every lane must satisfy `(indices[i] as usize) * (scale as usize) < base.len()`.
+/// - On `x86_64` AVX-512, `_mm512_i32gather_epi32` loads a 32-bit word per lane, so
+///   ensure at least 3 trailing bytes past the highest accessed byte
+///   (`(indices[i] as usize) * (scale as usize) + 4 <= base.len()`).
 #[inline]
 pub fn gather_u32index_u8(indices: u32x16, base: &[u8], scale: u8) -> u8x16 {
+    debug_assert!(
+        matches!(scale, 1 | 2 | 4 | 8),
+        "scale must be 1, 2, 4, or 8, got {scale}"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         // Requires AVX512BW for _mm512_cvtepi32_epi8
@@ -142,13 +157,19 @@ pub fn gather_u32index_u8(indices: u32x16, base: &[u8], scale: u8) -> u8x16 {
 /// # Arguments
 /// * `indices` - Vector of 16 u32 indices
 /// * `base` - Base slice to gather from
-/// * `scale` - Scale factor applied to each index (1, 2, 4, or 8)
+/// * `scale` - Scale factor applied to each index (`1`, `2`, `4`, or `8`)
 /// * `mask` - 16-bit mask indicating which lanes to gather (1 = gather, 0 = use fallback)
 /// * `fallback` - Fallback values (low byte used) for masked-off lanes
 ///
-/// # Safety
-/// For lanes where the mask bit is 1, the caller must ensure that
-/// `indices[i] * scale < base.len()`. Out-of-bounds access is undefined behavior.
+/// # Safety / Preconditions
+/// **WARNING — unchecked on AVX-512:** This function assumes the caller has already
+/// validated all active indices (`(mask >> i) & 1 != 0`). Out-of-bounds active indices
+/// cause **undefined behavior** on `x86_64` AVX-512, and panic on the scalar fallback:
+/// - `scale` must be `1`, `2`, `4`, or `8`.
+/// - Every active lane must satisfy `(indices[i] as usize) * (scale as usize) < base.len()`.
+/// - On `x86_64` AVX-512, `_mm512_mask_i32gather_epi32` loads a 32-bit word per active lane,
+///   so ensure at least 3 trailing bytes past the highest accessed byte
+///   (`(indices[i] as usize) * (scale as usize) + 4 <= base.len()`).
 #[inline]
 pub fn gather_masked_u32index_u8(
     indices: u32x16,
@@ -157,6 +178,10 @@ pub fn gather_masked_u32index_u8(
     mask: u16,
     fallback: u32x16,
 ) -> u8x16 {
+    debug_assert!(
+        matches!(scale, 1 | 2 | 4 | 8),
+        "scale must be 1, 2, 4, or 8, got {scale}"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         // Requires AVX512BW for _mm512_cvtepi32_epi8
@@ -175,13 +200,21 @@ pub fn gather_masked_u32index_u8(
 /// # Arguments
 /// * `indices` - Vector of 16 u32 indices
 /// * `base` - Base slice to gather from
-/// * `scale` - Scale factor applied to each index (1, 2, 4, or 8)
+/// * `scale` - Scale factor in bytes applied to each index (`1`, `2`, `4`, or `8`; use `4` for direct `u32` indexing)
 ///
-/// # Safety
-/// The caller must ensure that the computed byte offset is valid.
-/// Out-of-bounds access is undefined behavior.
+/// # Safety / Preconditions
+/// **WARNING — unchecked on AVX-512:** This function assumes the caller has already
+/// validated all indices. Out-of-bounds indices cause **undefined behavior** on `x86_64`
+/// AVX-512, and panic on the scalar fallback:
+/// - `scale` must be `1`, `2`, `4`, or `8`.
+/// - Every lane's byte offset `(indices[i] as usize) * (scale as usize)` must be 4-byte
+///   aligned and satisfy `byte_offset + 4 <= base.len() * 4`.
 #[inline]
 pub fn gather_u32index_u32(indices: u32x16, base: &[u32], scale: u8) -> u32x16 {
+    debug_assert!(
+        matches!(scale, 1 | 2 | 4 | 8),
+        "scale must be 1, 2, 4, or 8, got {scale}"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -200,13 +233,17 @@ pub fn gather_u32index_u32(indices: u32x16, base: &[u32], scale: u8) -> u32x16 {
 /// # Arguments
 /// * `indices` - Vector of 16 u32 indices
 /// * `base` - Base slice to gather from
-/// * `scale` - Scale factor applied to each index (1, 2, 4, or 8)
+/// * `scale` - Scale factor in bytes applied to each index (`1`, `2`, `4`, or `8`; use `4` for direct `u32` indexing)
 /// * `mask` - 16-bit mask indicating which lanes to gather (1 = gather, 0 = use fallback)
 /// * `fallback` - Fallback values for masked-off lanes
 ///
-/// # Safety
-/// For lanes where the mask bit is 1, the caller must ensure that
-/// the computed byte offset is valid. Out-of-bounds access is undefined behavior.
+/// # Safety / Preconditions
+/// **WARNING — unchecked on AVX-512:** This function assumes the caller has already
+/// validated all active indices (`(mask >> i) & 1 != 0`). Out-of-bounds active indices
+/// cause **undefined behavior** on `x86_64` AVX-512, and panic on the scalar fallback:
+/// - `scale` must be `1`, `2`, `4`, or `8`.
+/// - Every active lane's byte offset `(indices[i] as usize) * (scale as usize)` must be
+///   4-byte aligned and satisfy `byte_offset + 4 <= base.len() * 4`.
 #[inline]
 pub fn gather_masked_u32index_u32(
     indices: u32x16,
@@ -215,6 +252,10 @@ pub fn gather_masked_u32index_u32(
     mask: u16,
     fallback: u32x16,
 ) -> u32x16 {
+    debug_assert!(
+        matches!(scale, 1 | 2 | 4 | 8),
+        "scale must be 1, 2, 4, or 8, got {scale}"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") {
@@ -476,7 +517,8 @@ mod tests {
 
     #[test]
     fn test_gather_u32index_u8_non_sequential() {
-        let data: Vec<u8> = (0..256).map(|i| i as u8).collect();
+        // Include 3 trailing padding bytes so AVX-512 4-byte gather at index 255 stays in bounds
+        let data: Vec<u8> = (0..260).map(|i| (i % 256) as u8).collect();
         let indices = u32x16::from([100, 50, 200, 25, 150, 75, 225, 10, 0, 255, 128, 64, 192, 32, 96, 160]);
 
         let result = gather_u32index_u8(indices, &data, 1);

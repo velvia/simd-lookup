@@ -63,7 +63,9 @@ use wide::{u8x16, u32x16};
 use rustc_hash::FxHashMap;
 
 use crate::{
-    bulk_vec_extender::{BulkVecExtender, SliceU8SIMDExtender}, compress_store_u8x16, compress_store_u32x16, gather_u32index_u32, gather_u32index_u8, prefetch::{L3, prefetch_eight_offsets}
+    bulk_vec_extender::{BulkVecExtender, SliceU8SIMDExtender},
+    compress_store_u8x16, compress_store_u32x16,
+    prefetch::{L3, prefetch_eight_offsets},
 };
 
 /// Safe lookup helper: returns the value at the given offset, or 0 if out of bounds

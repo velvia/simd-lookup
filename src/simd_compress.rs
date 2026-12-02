@@ -77,9 +77,6 @@ use std::arch::x86_64::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::is_x86_feature_detected;
 
-#[cfg(target_arch = "aarch64")]
-use std::arch::aarch64::*;
-
 use crate::wide_utils::{
     SimdSplit,
     SHUFFLE_COMPRESS_IDX_U8_HI, SHUFFLE_COMPRESS_IDX_U8_LO,
@@ -123,8 +120,8 @@ pub fn compress_store_u32x8(data: u32x8, mask: u8, dest: &mut [u32]) -> usize {
 
     #[cfg(target_arch = "aarch64")]
     {
-        // Use NEON TBL-based shuffle - faster than conditional branches
-        unsafe { compress_store_u32x8_neon(data, mask, count, dest) };
+        // Use wide::ShuffleExt (NEON TBL2) - faster than conditional branches
+        compress_store_u32x8_neon(data, mask, dest);
         return count;
     }
 
@@ -234,28 +231,14 @@ static COMPRESS_BYTE_IDX_U32X8: [(u8x16, u8x16); 256] = {
     table
 };
 
-/// NEON-optimized compress store for u32x8 using TBL instruction.
+/// NEON-optimized compress store for u32x8 using `wide::ShuffleExt` (NEON `vqtbl2q_u8`).
 /// Writes full 32 bytes directly; only first `count` elements are valid.
 /// Caller must ensure dest has room for 8 elements.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-#[target_feature(enable = "neon")]
-unsafe fn compress_store_u32x8_neon(data: u32x8, mask: u8, _count: usize, dest: &mut [u32]) {
-    unsafe {
-        let (idx_lo, idx_hi) = COMPRESS_BYTE_IDX_U32X8[mask as usize];
-
-        let [data_lo, data_hi]: [u8x16; 2] = wide::bytemuck::cast(data);
-        let tables = uint8x16x2_t(data_lo.into(), data_hi.into());
-
-        // TBL2 shuffle both halves
-        let result_lo = vqtbl2q_u8(tables, idx_lo.into());
-        let result_hi = vqtbl2q_u8(tables, idx_hi.into());
-
-        // Store full 32 bytes directly
-        let dest_ptr = dest.as_mut_ptr() as *mut u8;
-        vst1q_u8(dest_ptr, result_lo);
-        vst1q_u8(dest_ptr.add(16), result_hi);
-    }
+fn compress_store_u32x8_neon(data: u32x8, mask: u8, dest: &mut [u32]) {
+    let compressed = compress_u32x8_neon_vec(data, mask);
+    dest[..8].copy_from_slice(compressed.as_array());
 }
 
 /// NEON-optimized compress for u32x8 returning a vector.
@@ -440,8 +423,8 @@ pub fn compress_store_u8x16(data: u8x16, mask: u16, dest: &mut [u8]) -> usize {
 
     #[cfg(target_arch = "aarch64")]
     {
-        // Use NEON TBL shuffle - eliminates 16 conditional branches
-        unsafe { compress_store_u8x16_neon(data, mask, count, dest) };
+        // Use wide u8x16::shuffle (NEON TBL) - eliminates 16 conditional branches
+        compress_store_u8x16_neon(data, mask, dest);
         return count;
     }
 
@@ -522,17 +505,14 @@ static COMPRESS_BYTE_IDX_U8X16: [u8x16; 65536] = {
     table
 };
 
-/// NEON-optimized compress store for u8x16 using TBL instruction.
+/// NEON-optimized compress store for u8x16 using `u8x16::shuffle` (NEON `vqtbl1q_u8`).
 /// Writes full 16 bytes directly; only first `count` elements are valid.
 /// Caller must ensure dest has room for 16 elements.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-#[target_feature(enable = "neon")]
-unsafe fn compress_store_u8x16_neon(data: u8x16, mask: u16, _count: usize, dest: &mut [u8]) {
-    unsafe {
-        let result = vqtbl1q_u8(data.into(), COMPRESS_BYTE_IDX_U8X16[mask as usize].into());
-        vst1q_u8(dest.as_mut_ptr(), result);
-    }
+fn compress_store_u8x16_neon(data: u8x16, mask: u16, dest: &mut [u8]) {
+    let result = data.shuffle(COMPRESS_BYTE_IDX_U8X16[mask as usize]);
+    dest[..16].copy_from_slice(result.as_array());
 }
 
 /// Gather-style compress for u8x16 - direct indexed writes to destination.
